@@ -6,7 +6,7 @@ on:
       - ci/recover-studio-kill
 
 concurrency:
-  group: recover-probe
+  group: recover-probe-063
   cancel-in-progress: true
 
 jobs:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [cap-v0.6.3, main]
+        ref: [cap-v0.6.3]
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 75
     env:
@@ -44,6 +44,18 @@ jobs:
           cache-bin: "false"
           save-if: "false"
           workspaces: apps/desktop-gpui -> target
+
+      - name: Seed ONNX Runtime for old tags
+        if: matrix.ref == 'cap-v0.6.3'
+        run: |
+          set -euo pipefail
+          mkdir -p target/native-deps/onnxruntime/lib "$RUNNER_TEMP/ort"
+          curl -sSfL -o "$RUNNER_TEMP/ort/ort.nupkg" https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.2/microsoft.ml.onnxruntime.1.24.2.nupkg
+          unzip -q -o "$RUNNER_TEMP/ort/ort.nupkg" 'runtimes/osx-arm64/native/*' -d "$RUNNER_TEMP/ort"
+          cp "$RUNNER_TEMP/ort/runtimes/osx-arm64/native/libonnxruntime.dylib" target/native-deps/onnxruntime/lib/libonnxruntime.dylib
+          codesign -s - -f target/native-deps/onnxruntime/lib/libonnxruntime.dylib
+          printf 'onnxruntime-osx-arm64-1.24.2.tgz' > target/native-deps/onnxruntime/lib/asset.txt
+          touch target/onnxruntime-osx-arm64-1.24.2.tgz
 
       - name: Run setup
         run: node scripts/setup.js
@@ -120,6 +132,7 @@ jobs:
 
   vt-delay:
     name: Encoder latency at sparse frames
+    if: false
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 40
     steps:
