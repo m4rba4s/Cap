@@ -6,16 +6,18 @@ on:
       - ci/recover-studio-kill
 
 concurrency:
-  group: recover-probe-063
+  group: recover-probe-fix
   cancel-in-progress: true
 
 jobs:
   probe:
-    name: Studio kill and recover (${{ matrix.ref }})
+    name: Studio kill and recover (${{ matrix.ref }} ${{ matrix.patch }})
     strategy:
       fail-fast: false
       matrix:
-        ref: [cap-v0.6.3]
+        include:
+          - ref: ce217effc4631f3587efdccdd04ab8785f685483
+            patch: fix.patch
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 75
     env:
@@ -31,6 +33,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: probe
+
+      - name: Apply patch
+        if: matrix.patch != ''
+        run: patch -p1 < "probe/.github/recover-probe/${{ matrix.patch }}"
 
       - name: Rust setup
         uses: dtolnay/rust-toolchain@1.95.0
@@ -126,9 +132,45 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: recover-probe-${{ matrix.ref }}
+          name: recover-probe-fix
           path: ${{ runner.temp }}/out
           retention-days: 3
+
+  unit:
+    name: Still screen test, before and after
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ce217effc4631f3587efdccdd04ab8785f685483
+      - uses: actions/checkout@v4
+        with:
+          path: probe
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          cache-bin: "false"
+          save-if: "false"
+      - name: Run setup
+        run: node scripts/setup.js
+        env:
+          RUST_TARGET_TRIPLE: aarch64-apple-darwin
+      - name: Before (test only)
+        run: |
+          patch -p1 < probe/.github/recover-probe/testonly.patch
+          set +e
+          cargo +1.95.0 test -p cap-recording --lib -- still_screen 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading)' | tail -40
+          echo "before exit: ${PIPESTATUS[0]}"
+          patch -R -p1 < probe/.github/recover-probe/testonly.patch
+      - name: After (fix)
+        run: |
+          patch -p1 < probe/.github/recover-probe/fix.patch
+          cargo +1.95.0 test -p cap-recording --lib 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading)' | grep -E 'test result|FAILED|failed|panicked|still_screen|error' | tail -60
+          exit ${PIPESTATUS[0]}
 
   vt-delay:
     name: Encoder latency at sparse frames
