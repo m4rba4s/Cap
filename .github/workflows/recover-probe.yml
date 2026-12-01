@@ -1,0 +1,119 @@
+name: Recover probe (scratch)
+
+on:
+  push:
+    branches:
+      - ci/recover-studio-kill
+
+concurrency:
+  group: recover-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Studio kill and recover (${{ matrix.ref }})
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [cap-v0.6.3, main]
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      TARGET: aarch64-apple-darwin
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Checkout probe scripts
+        uses: actions/checkout@v4
+        with:
+          path: probe
+
+      - name: Rust setup
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-gpui
+          cache-bin: "false"
+          save-if: "false"
+          workspaces: apps/desktop-gpui -> target
+
+      - name: Run setup
+        run: node scripts/setup.js
+        env:
+          RUST_TARGET_TRIPLE: aarch64-apple-darwin
+
+      - name: Prepare GPUI dependency
+        run: |
+          node scripts/sync-desktop-versions.mjs
+          ./scripts/prepare-gpui-dependency.sh
+
+      - name: Build the app
+        run: |
+          set -euo pipefail
+          frameworks="$GITHUB_WORKSPACE/apps/desktop-gpui/target/$TARGET/Frameworks"
+          mkdir -p "$frameworks" "$GITHUB_WORKSPACE/apps/desktop-gpui/target/$TARGET/debug/Frameworks"
+          ln -sfn "$GITHUB_WORKSPACE/target/Frameworks/Spacedrive.framework" "$frameworks/Spacedrive.framework"
+          ln -sfn "$GITHUB_WORKSPACE/target/Frameworks/Spacedrive.framework" "$GITHUB_WORKSPACE/apps/desktop-gpui/target/$TARGET/debug/Frameworks/Spacedrive.framework"
+          cargo +1.95.0 build --manifest-path apps/desktop-gpui/Cargo.toml --locked --target "$TARGET" --bin cap-gpui
+          echo "$GITHUB_WORKSPACE/apps/desktop-gpui/target/$TARGET/debug/cap-gpui" > "$RUNNER_TEMP/app-binary"
+
+      - name: Capture permissions and display
+        run: |
+          set -euo pipefail
+          sudo pmset -a displaysleep 0 sleep 0 disksleep 0
+          caffeinate -u -t 2
+          nohup caffeinate -dimsu > /dev/null 2>&1 &
+          brew install --cask blackhole-2ch
+          brew install switchaudio-osx
+          sudo killall coreaudiod || true
+          for _ in $(seq 1 30); do
+            SwitchAudioSource -a -t output | grep -qx "BlackHole 2ch" && break
+            sleep 1
+          done
+          SwitchAudioSource -s "BlackHole 2ch" -t output
+          SwitchAudioSource -s "BlackHole 2ch" -t input
+          cat "$RUNNER_TEMP/app-binary" > "$RUNNER_TEMP/capture-binaries"
+          p=$$
+          while [ "$p" -gt 1 ]; do
+            ps -o comm= -p "$p"
+            p=$(ps -o ppid= -p "$p" | tr -d ' ')
+          done >> "$RUNNER_TEMP/capture-binaries"
+          db="/Library/Application Support/com.apple.TCC/TCC.db"
+          user_db="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+          approvals="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+          mkdir -p "$(dirname "$approvals")"
+          now=$(date +%s)
+          until=$(date -u -v+1y '+%a %b %d %H:%M:%S GMT %Y')
+          sort -u "$RUNNER_TEMP/capture-binaries" | grep '^/' | while read -r client; do
+            for service in kTCCServiceScreenCapture kTCCServiceMicrophone; do
+              row="INSERT OR REPLACE INTO access (service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier,flags,last_modified) VALUES ('$service','$client',1,2,4,1,'UNUSED',0,$now);"
+              sudo sqlite3 "$db" "$row"
+              sqlite3 "$user_db" "$row"
+            done
+            /usr/libexec/PlistBuddy -c "Add :$client date $until" "$approvals" >/dev/null 2>&1 || true
+          done
+          killall tccd || true
+          sudo killall tccd || true
+          sleep 2
+
+      - name: Kill and recover
+        run: |
+          set -uo pipefail
+          bash probe/.github/recover-probe/run.sh "$(cat "$RUNNER_TEMP/app-binary")" "$RUNNER_TEMP/out" static
+          bash probe/.github/recover-probe/run.sh "$(cat "$RUNNER_TEMP/app-binary")" "$RUNNER_TEMP/out" busy
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recover-probe-${{ matrix.ref }}
+          path: ${{ runner.temp }}/out
+          retention-days: 3
