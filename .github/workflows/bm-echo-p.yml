@@ -1,0 +1,280 @@
+name: Scratch BM P1-5 main vs backup and drift-free
+# Temporary branch (deleted after use): real Cap Notes meetings on hosted Macs with BlackHole
+# inputs, for the backup microphone's echo question. Nothing ships.
+
+on:
+  push:
+    branches: [ci/bm-echo-g*]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+  HEAD_REF: 8bdb3311d7aeb058d85d1320622bc1d3f0a06ded
+
+jobs:
+  build-mac:
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_REF }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          target: aarch64-apple-darwin
+          prefix-key: v1-rust-gpui
+          workspaces: apps/desktop-gpui -> target
+      - run: node scripts/setup.js
+        env:
+          RUST_TARGET_TRIPLE: aarch64-apple-darwin
+      - name: Build
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$stage/bin" "$stage/Frameworks" "$stage/lib"
+          node scripts/sync-desktop-versions.mjs
+          ./scripts/prepare-gpui-dependency.sh
+          cargo +1.95.0 build --manifest-path apps/desktop-gpui/Cargo.toml --locked --release --bin cap-gpui 2>&1 | tail -3
+          cp apps/desktop-gpui/target/release/cap-gpui "$stage/bin/cap-gpui"
+          codesign --force -s - "$stage/bin/cap-gpui"
+          cp -RL target/Frameworks/Spacedrive.framework "$stage/Frameworks/"
+          cp target/native-deps/onnxruntime/lib/libonnxruntime.dylib "$stage/lib/"
+          git rev-parse HEAD > "$stage/sha.txt"
+          tar -C "$stage" -czf "$RUNNER_TEMP/bm-mac-app.tgz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bm-mac-8bdb
+          path: ${{ runner.temp }}/bm-mac-app.tgz
+          retention-days: 3
+
+  drive-main:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: M1
+            rows: "M12-1|2|12|20|1|165|1|138;M20-1|2|20|20|1|165|1|138;Mq-1|2|12|20|1|160|1|93"
+          - job: M3
+            rows: "M12-3|2|12|20|1|165|1|138;M20-3|2|20|20|1|165|1|138;Mq-3|2|12|20|1|160|1|93"
+          - job: M4
+            rows: "M12-4|2|12|20|1|165|1|138;M20-4|2|20|20|1|165|1|138;Mq-4|2|12|20|1|160|1|93"
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The build (base c625ddec24, run 46654364908)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 60); do gh run download 46654364908 -R "${{ github.repository }}" -n bm-mac-base -D "$RUNNER_TEMP/tgz" && break; sleep 30; done
+      - name: Unpack, tools, grants
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/s"; mkdir -p "$S"
+          tar xzf "$RUNNER_TEMP/tgz/bm-mac-app.tgz" -C "$S"
+          cat "$S/sha.txt"
+          echo "S=$S" >> "$GITHUB_ENV"
+          brew install switchaudio-osx > /dev/null
+          brew install --cask blackhole-2ch blackhole-16ch > /dev/null
+          sudo killall coreaudiod 2> /dev/null || true; sleep 3
+          python3 -m pip install -q --break-system-packages imageio-ffmpeg numpy || python3 -m pip install -q --user imageio-ffmpeg numpy
+          echo "BME_FFMPEG=$(python3 -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
+          U="$HOME/Library/Application Support/com.apple.TCC/TCC.db"; SY="/Library/Application Support/com.apple.TCC/TCC.db"
+          for client in /usr/local/opt/runner/provisioner/provisioner /usr/local/opt/runner/runprovisioner.sh \
+            /opt/hca/hosted-compute-agent /opt/hca/start_hca.sh /bin/bash /bin/zsh /bin/sh "$S/bin/cap-gpui"; do
+            for service in kTCCServiceMicrophone kTCCServiceAudioCapture kTCCServiceScreenCapture; do
+              row="'$service','$client',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1687786159,NULL,NULL,'UNUSED',1687786159"
+              sqlite3 "$U" "insert or replace into access values ($row)" 2> /dev/null || true
+              sudo sqlite3 "$SY" "insert or replace into access values ($row)" 2> /dev/null || true
+            done
+          done
+          sudo killall tccd 2> /dev/null || true; killall tccd 2> /dev/null || true; sleep 2
+          system_profiler SPAudioDataType | grep -E "^\s{8}[^ ].*:$|Default (Output|Input)|Transport" || true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/meeting-models
+          key: meeting-models-v1-${{ hashFiles('scripts/ci/meetings/models.sh') }}
+      - run: for i in 1 2 3 4 5; do bash scripts/ci/meetings/models.sh "$RUNNER_TEMP/meeting-models" > /dev/null && break; sleep 20; done
+      - name: Rows
+        run: |
+          set +e
+          SwitchAudioSource -t output -s "BlackHole 16ch"
+          SwitchAudioSource -t input -s "BlackHole 16ch"
+          echo "default output: $(SwitchAudioSource -t output -c) input: $(SwitchAudioSource -t input -c)"
+          export CAP_MEETINGS_MODELS="$RUNNER_TEMP/meeting-models"
+          export ORT_DYLIB_PATH="$S/lib/libonnxruntime.dylib"
+          bash .bme/bme.sh "$S/bin/cap-gpui" "$RUNNER_TEMP/out" "${{ matrix.rows }}"
+          echo "=== $(cat "$S/sha.txt") ${{ matrix.job }}"
+          sed 's/^/BMR /' "$RUNNER_TEMP/out/result.txt"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bm-out-${{ matrix.job }}
+          path: |
+            ${{ runner.temp }}/out
+            !${{ runner.temp }}/out/*/data/rec
+            !${{ runner.temp }}/out/vo_play
+          retention-days: 4
+
+  drive-backup:
+    needs: build-mac
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: B1
+            rows: "B12-1|1|12|20|1|165|1|138;B20-1|1|20|20|1|165|1|138;Bq-1|1|12|20|1|160|1|93"
+          - job: B2
+            rows: "B12-2|1|12|20|1|165|1|138;B20-2|1|20|20|1|165|1|138;Bq-2|1|12|20|1|160|1|93"
+          - job: B3
+            rows: "B12-3|1|12|20|1|165|1|138;B20-3|1|20|20|1|165|1|138;Bq-3|1|12|20|1|160|1|93"
+          - job: B4
+            rows: "B12-4|1|12|20|1|165|1|138;B20-4|1|20|20|1|165|1|138;Bq-4|1|12|20|1|160|1|93"
+          - job: B5
+            rows: "B12-5|1|12|20|1|165|1|138;B20-5|1|20|20|1|165|1|138;Bq-5|1|12|20|1|160|1|93"
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bm-mac-8bdb
+          path: ${{ runner.temp }}/tgz
+      - name: Unpack, tools, grants
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/s"; mkdir -p "$S"
+          tar xzf "$RUNNER_TEMP/tgz/bm-mac-app.tgz" -C "$S"
+          cat "$S/sha.txt"
+          echo "S=$S" >> "$GITHUB_ENV"
+          brew install switchaudio-osx > /dev/null
+          brew install --cask blackhole-2ch blackhole-16ch > /dev/null
+          sudo killall coreaudiod 2> /dev/null || true; sleep 3
+          python3 -m pip install -q --break-system-packages imageio-ffmpeg numpy || python3 -m pip install -q --user imageio-ffmpeg numpy
+          echo "BME_FFMPEG=$(python3 -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
+          U="$HOME/Library/Application Support/com.apple.TCC/TCC.db"; SY="/Library/Application Support/com.apple.TCC/TCC.db"
+          for client in /usr/local/opt/runner/provisioner/provisioner /usr/local/opt/runner/runprovisioner.sh \
+            /opt/hca/hosted-compute-agent /opt/hca/start_hca.sh /bin/bash /bin/zsh /bin/sh "$S/bin/cap-gpui"; do
+            for service in kTCCServiceMicrophone kTCCServiceAudioCapture kTCCServiceScreenCapture; do
+              row="'$service','$client',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1687786159,NULL,NULL,'UNUSED',1687786159"
+              sqlite3 "$U" "insert or replace into access values ($row)" 2> /dev/null || true
+              sudo sqlite3 "$SY" "insert or replace into access values ($row)" 2> /dev/null || true
+            done
+          done
+          sudo killall tccd 2> /dev/null || true; killall tccd 2> /dev/null || true; sleep 2
+          system_profiler SPAudioDataType | grep -E "^\s{8}[^ ].*:$|Default (Output|Input)|Transport" || true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/meeting-models
+          key: meeting-models-v1-${{ hashFiles('scripts/ci/meetings/models.sh') }}
+      - run: for i in 1 2 3 4 5; do bash scripts/ci/meetings/models.sh "$RUNNER_TEMP/meeting-models" > /dev/null && break; sleep 20; done
+      - name: Rows
+        run: |
+          set +e
+          SwitchAudioSource -t output -s "BlackHole 16ch"
+          SwitchAudioSource -t input -s "BlackHole 16ch"
+          echo "default output: $(SwitchAudioSource -t output -c) input: $(SwitchAudioSource -t input -c)"
+          export CAP_MEETINGS_MODELS="$RUNNER_TEMP/meeting-models"
+          export ORT_DYLIB_PATH="$S/lib/libonnxruntime.dylib"
+          bash .bme/bme.sh "$S/bin/cap-gpui" "$RUNNER_TEMP/out" "${{ matrix.rows }}"
+          echo "=== $(cat "$S/sha.txt") ${{ matrix.job }}"
+          sed 's/^/BMR /' "$RUNNER_TEMP/out/result.txt"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bm-out-${{ matrix.job }}
+          path: |
+            ${{ runner.temp }}/out
+            !${{ runner.temp }}/out/*/data/rec
+            !${{ runner.temp }}/out/vo_play
+          retention-days: 4
+
+  drive-free:
+    needs: build-mac
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: F1
+            rows: "D6-1|1|6|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D12-1|1|12|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D20-1|1|20|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D6-2|1|6|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D12-2|1|12|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000"
+          - job: F2
+            rows: "D20-2|1|20|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D6-3|1|6|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D12-3|1|12|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D20-3|1|20|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D6-4|1|6|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000"
+          - job: F3
+            rows: "D12-4|1|12|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D20-4|1|20|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D6-5|1|6|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D12-5|1|12|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000;D20-5|1|20|20|0|70|1|43|CAP_GPUI_MEETING_BACKUP_FAULT=primary:stall@2000"
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bm-mac-8bdb
+          path: ${{ runner.temp }}/tgz
+      - name: Unpack, tools, grants
+        run: |
+          set -euo pipefail
+          S="$RUNNER_TEMP/s"; mkdir -p "$S"
+          tar xzf "$RUNNER_TEMP/tgz/bm-mac-app.tgz" -C "$S"
+          cat "$S/sha.txt"
+          echo "S=$S" >> "$GITHUB_ENV"
+          brew install switchaudio-osx > /dev/null
+          brew install --cask blackhole-2ch blackhole-16ch > /dev/null
+          sudo killall coreaudiod 2> /dev/null || true; sleep 3
+          python3 -m pip install -q --break-system-packages imageio-ffmpeg numpy || python3 -m pip install -q --user imageio-ffmpeg numpy
+          echo "BME_FFMPEG=$(python3 -c 'import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())')" >> "$GITHUB_ENV"
+          U="$HOME/Library/Application Support/com.apple.TCC/TCC.db"; SY="/Library/Application Support/com.apple.TCC/TCC.db"
+          for client in /usr/local/opt/runner/provisioner/provisioner /usr/local/opt/runner/runprovisioner.sh \
+            /opt/hca/hosted-compute-agent /opt/hca/start_hca.sh /bin/bash /bin/zsh /bin/sh "$S/bin/cap-gpui"; do
+            for service in kTCCServiceMicrophone kTCCServiceAudioCapture kTCCServiceScreenCapture; do
+              row="'$service','$client',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,1687786159,NULL,NULL,'UNUSED',1687786159"
+              sqlite3 "$U" "insert or replace into access values ($row)" 2> /dev/null || true
+              sudo sqlite3 "$SY" "insert or replace into access values ($row)" 2> /dev/null || true
+            done
+          done
+          sudo killall tccd 2> /dev/null || true; killall tccd 2> /dev/null || true; sleep 2
+          system_profiler SPAudioDataType | grep -E "^\s{8}[^ ].*:$|Default (Output|Input)|Transport" || true
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/meeting-models
+          key: meeting-models-v1-${{ hashFiles('scripts/ci/meetings/models.sh') }}
+      - run: for i in 1 2 3 4 5; do bash scripts/ci/meetings/models.sh "$RUNNER_TEMP/meeting-models" > /dev/null && break; sleep 20; done
+      - name: Rows
+        run: |
+          set +e
+          SwitchAudioSource -t output -s "BlackHole 16ch"
+          SwitchAudioSource -t input -s "BlackHole 16ch"
+          echo "default output: $(SwitchAudioSource -t output -c) input: $(SwitchAudioSource -t input -c)"
+          export CAP_MEETINGS_MODELS="$RUNNER_TEMP/meeting-models"
+          export ORT_DYLIB_PATH="$S/lib/libonnxruntime.dylib"
+          bash .bme/bme.sh "$S/bin/cap-gpui" "$RUNNER_TEMP/out" "${{ matrix.rows }}"
+          echo "=== $(cat "$S/sha.txt") ${{ matrix.job }}"
+          sed 's/^/BMR /' "$RUNNER_TEMP/out/result.txt"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bm-out-${{ matrix.job }}
+          path: |
+            ${{ runner.temp }}/out
+            !${{ runner.temp }}/out/*/data/rec
+            !${{ runner.temp }}/out/vo_play
+          retention-days: 4
