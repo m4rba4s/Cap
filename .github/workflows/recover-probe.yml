@@ -117,3 +117,26 @@ jobs:
           name: recover-probe-${{ matrix.ref }}
           path: ${{ runner.temp }}/out
           retention-days: 3
+
+  vt-delay:
+    name: Encoder latency at sparse frames
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: aarch64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          cache-bin: "false"
+          save-if: "false"
+      - name: Run setup
+        run: node scripts/setup.js
+        env:
+          RUST_TARGET_TRIPLE: aarch64-apple-darwin
+      - name: Measure
+        run: |
+          cp .github/recover-probe/vt_delay.rs crates/enc-ffmpeg/examples/vt_delay.rs
+          cargo +1.95.0 run -p cap-enc-ffmpeg --example vt_delay 2>&1 | grep -vE '^\s+(Compiling|Downloaded|Downloading)'
